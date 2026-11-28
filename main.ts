@@ -124,6 +124,14 @@ function reduce(rgba: Uint8Array, w: number, h: number): Reduced {
     const key = (r << 24) | (g << 16) | (b << 8) | a;
     if (!seen.has(key)) seen.set(key, 0);
   }
+  /* Opaque grey first: a grey image with <= 256 levels must use colour
+   * type 0 (one byte per pixel, no palette chunk), not a palette, which
+   * would waste up to ~780 bytes on a PLTE chunk for identical pixels. */
+  if (allGrey && allOpaque) {
+    const data = new Uint8Array(n);
+    for (let i = 0; i < n; i++) data[i] = rgba[i * 4];
+    return { bpp: 1, ctype: 0, data, palette: null, trns: null };
+  }
   if (seen.size <= 256) {
     const cols = [...seen.keys()].sort((x, y) => {
       const bx = ((x >>> 24) & 255) + ((x >>> 16) & 255) + ((x >>> 8) & 255);
