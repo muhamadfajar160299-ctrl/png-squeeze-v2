@@ -21,7 +21,7 @@
 #include <wasm_simd128.h>
 
 /* ---------------- configuration (fixed, deterministic) ---------------- */
-#define BLOCK_LEN 262144   /* filtered bytes per deflate block */
+#define BLOCK_LEN 524288   /* filtered bytes per deflate block */
 #define CHAIN_LIMIT 1024     /* hash-chain steps while finding matches */
 #define CHAIN_LIMIT_GOOD 16 /* chain steps once a long match is found */
 #define GOOD_LEN 32
@@ -51,6 +51,11 @@ static int32_t head[HASH_SIZE];
 static int32_t prevv[BLOCK_LEN];
 static uint16_t match_len[BLOCK_LEN];
 static uint16_t match_dist[BLOCK_LEN];
+/* Second candidate per position: the longest match at a near distance
+ * (<= 1024). The DP otherwise only sees the single longest match, so it
+ * cannot pick a slightly shorter match whose distance code is far cheaper. */
+static uint16_t match_len2[BLOCK_LEN];
+static uint16_t match_dist2[BLOCK_LEN];
 static int32_t dp_cost[BLOCK_LEN + 1];
 static uint16_t dp_len[BLOCK_LEN + 1];   /* 0 = literal, else match length */
 static uint16_t dp_dist[BLOCK_LEN + 1];
@@ -500,12 +505,33 @@ static size_t choose_filters(int w, int h, int bpp) {
     for (int y = 0; y < h; y++) {
       const uint8_t *cur = inbuf + (size_t)y * (size_t)rowlen;
       const uint8_t *up = y ? cur - rowlen : zero_row;
-      uint32_t bestc = 0xFFFFFFFFu;
+      /* Previous row's chosen filtered bytes (already written by this
+       * pass). Runs of equal bytes against them compress via LZ77
+       * matches at distance rowlen, so they earn a bonus below. */
+      const uint8_t *prev = y ? filt + (size_t)(y - 1) * (size_t)(rowlen + 1) + 1 : NULL;
+      int32_t bestc = 0x7FFFFFFF;
       int bestf = 0;
       for (int f = 0; f < 5; f++) {
         filter_row(cur, up, rowlen, bpp, f, tmprows[f]);
-        uint32_t c = costab[f]; /* the filter-type byte itself */
-        for (int i = 0; i < rowlen; i++) c += costab[tmprows[f][i]];
+        int32_t c = (int32_t)costab[f]; /* the filter-type byte itself */
+        for (int i = 0; i < rowlen; i++) c += (int32_t)costab[tmprows[f][i]];
+        if (prev) {
+          /* Bonus: bytes in runs of >= 3 that equal the previous row's
+           * filtered bytes at the same position. A run of L such bytes
+           * becomes one match, saving roughly L literals minus one
+           * length/distance pair, about 4 bits per byte. */
+          int run = 0;
+          int32_t bonus = 0;
+          for (int i = 0; i < rowlen; i++) {
+            if (tmprows[f][i] == prev[i]) run++;
+            else {
+              if (run >= 3) bonus += (int32_t)(run * 32);
+              run = 0;
+            }
+          }
+          if (run >= 3) bonus += (int32_t)(run * 32);
+          c -= bonus;
+        }
         if (c < bestc) { bestc = c; bestf = f; }
       }
       filt[fpos++] = (uint8_t)bestf;
@@ -557,6 +583,9 @@ static void init_tables(void) {
 }
 
 /* ---------------- LZ77 match finding (hash chains, SIMD compare) ---------------- */
+/* Chain limit actually used by find_matches. The full compress uses
+ * CHAIN_LIMIT; the fast filter scoring below lowers it (and restores it). */
+static int chain_limit_cur = CHAIN_LIMIT;
 static inline uint32_t hash3(const uint8_t *p) {
   return (uint32_t)(((uint32_t)p[0] << 10) ^ ((uint32_t)p[1] << 5) ^ (uint32_t)p[2]) & HASH_MASK;
 }
@@ -579,12 +608,13 @@ static int match_length(const uint8_t *blk, int pos, int cand, int maxlen) {
 /* Longest match per position of one block (lengths/distances arrays). */
 static void find_matches(const uint8_t *blk, int n) {
   for (int i = 0; i < HASH_SIZE; i++) head[i] = -1;
-  for (int i = 0; i < n; i++) { match_len[i] = 0; match_dist[i] = 0; }
+  for (int i = 0; i < n; i++) { match_len[i] = 0; match_dist[i] = 0; match_len2[i] = 0; match_dist2[i] = 0; }
   for (int i = 0; i + MIN_MATCH <= n; i++) {
     uint32_t h = hash3(blk + i);
     int best_len = 0, best_dist = 0;
+    int near_len = 0, near_dist = 0;
     int cand = head[h];
-    int limit = CHAIN_LIMIT;
+    int limit = chain_limit_cur;
     int steps = 0;
     int maxlen = n - i;
     if (maxlen > MAX_MATCH) maxlen = MAX_MATCH;
@@ -592,6 +622,10 @@ static void find_matches(const uint8_t *blk, int n) {
       int dist = i - cand;
       if (dist > WIN_SIZE) break;
       int len = match_length(blk, i, cand, maxlen);
+      if (dist <= 1024 && len > near_len) {
+        near_len = len;
+        near_dist = dist;
+      }
       if (len > best_len) {
         best_len = len;
         best_dist = dist;
@@ -604,6 +638,10 @@ static void find_matches(const uint8_t *blk, int n) {
     if (best_len >= MIN_MATCH) {
       match_len[i] = (uint16_t)best_len;
       match_dist[i] = (uint16_t)best_dist;
+    }
+    if (near_len >= MIN_MATCH && near_dist != best_dist) {
+      match_len2[i] = (uint16_t)near_len;
+      match_dist2[i] = (uint16_t)near_dist;
     }
     prevv[i] = head[h];
     head[h] = i;
@@ -630,12 +668,23 @@ static void greedy_parse(const uint8_t *blk, int n) {
   freq_ll[256]++;
 }
 
+
+
 /* ---------------- optimal parse (shortest path) ---------------- */
 static int32_t lit_cost[NUM_LL];
 static int32_t len_cost[259];
 static int32_t dist_cost[WIN_SIZE + 1];
 static uint16_t fw_len[BLOCK_LEN];
 static uint16_t fw_dist[BLOCK_LEN];
+/* Backup of the forward sequence + frequencies, for keeping the better of
+ * two optimal-parse rounds (see compress_block). */
+static uint16_t fw_len_bk[BLOCK_LEN];
+static uint16_t fw_dist_bk[BLOCK_LEN];
+static uint32_t freq_ll_bk[NUM_LL];
+static uint32_t freq_d_bk[NUM_D];
+/* Item boundaries of the current forward sequence, for block splitting. */
+static int32_t item_pos[BLOCK_LEN + 1];
+static int nitems;
 
 static void build_cost_tables(void) {
   for (int s = 0; s < NUM_LL; s++) {
@@ -654,6 +703,32 @@ static void build_cost_tables(void) {
   }
 }
 
+/* Consider a match (length ml, distance dist) starting at position i in
+ * the shortest-path DP: for each length-code group, the longest length
+ * sharing that code dominates, so only it is tried. */
+static void dp_consider(int i, int n, int ml, int dist) {
+  int32_t c = dp_cost[i];
+  int32_t dc = dist_cost[dist];
+  int maxlen = n - i;
+  if (maxlen > MAX_MATCH) maxlen = MAX_MATCH;
+  if (ml > maxlen) ml = maxlen;
+  for (int k = 0; k < 29; k++) {
+    int lo = LEN_BASE[k];
+    if (lo < MIN_MATCH) lo = MIN_MATCH;
+    int hi = LEN_BASE[k] + (1 << LEN_EXTRA[k]) - 1;
+    if (hi > MAX_MATCH) hi = MAX_MATCH;
+    if (hi > ml) hi = ml;
+    if (lo > hi) continue;
+    int L = hi; /* longest length sharing this length code */
+    int32_t nc2 = c + len_cost[L] + dc;
+    if (nc2 < dp_cost[i + L]) {
+      dp_cost[i + L] = nc2;
+      dp_len[i + L] = (uint16_t)L;
+      dp_dist[i + L] = (uint16_t)dist;
+    }
+  }
+}
+
 /* Forward shortest-path DP. dp_len/dp_dist are indexed by END position. */
 static void dp_parse(const uint8_t *blk, int n) {
   const int32_t INF = 1 << 29;
@@ -668,24 +743,9 @@ static void dp_parse(const uint8_t *blk, int n) {
       dp_len[i + 1] = 0;
     }
     int ml = match_len[i];
-    if (ml >= MIN_MATCH) {
-      int32_t dc = dist_cost[match_dist[i]];
-      for (int k = 0; k < 29; k++) {
-        int lo = LEN_BASE[k];
-        if (lo < MIN_MATCH) lo = MIN_MATCH;
-        int hi = LEN_BASE[k] + (1 << LEN_EXTRA[k]) - 1;
-        if (hi > MAX_MATCH) hi = MAX_MATCH;
-        if (hi > ml) hi = ml;
-        if (lo > hi) continue;
-        int L = hi; /* longest length sharing this length code */
-        int32_t nc2 = c + len_cost[L] + dc;
-        if (nc2 < dp_cost[i + L]) {
-          dp_cost[i + L] = nc2;
-          dp_len[i + L] = (uint16_t)L;
-          dp_dist[i + L] = match_dist[i];
-        }
-      }
-    }
+    if (ml >= MIN_MATCH) dp_consider(i, n, ml, match_dist[i]);
+    int ml2 = match_len2[i];
+    if (ml2 >= MIN_MATCH) dp_consider(i, n, ml2, match_dist2[i]);
   }
 }
 
@@ -827,6 +887,17 @@ static size_t seq_bits(const uint8_t *blk, int n,
   return bits;
 }
 
+/* Dynamic-block bit cost of the current forward sequence: rebuild the
+ * lit/len and dist trees from the sequence's frequencies, then add the
+ * header cost and the sequence cost. Overwrites len_ll/len_d. */
+static size_t seq_dyn_bits(const uint8_t *blk, int n) {
+  build_lengths(freq_ll, NUM_LL, MAX_BITS, len_ll);
+  build_lengths(freq_d, NUM_D, MAX_BITS, len_d);
+  DynPrep prep;
+  prep_dynamic(len_ll, len_d, &prep);
+  return prep.header_bits + seq_bits(blk, n, len_ll, len_d);
+}
+
 static void emit_seq(BitW *w, const uint8_t *blk, int n,
                      const uint8_t *l_ll, const uint16_t *c_ll,
                      const uint8_t *l_d, const uint16_t *c_d) {
@@ -897,9 +968,188 @@ static void emit_stored(BitW *w, int bfinal, const uint8_t *blk, int n) {
   }
 }
 
+/* Fast bit estimate of one filtered block (blk, n bytes) using greedy LZ77
+ * with a short hash chain, scored under both the dynamic Huffman trees
+ * built from the greedy frequencies and the fixed trees (cheaper wins).
+ * Used only to RANK filter strategies; the full optimal-parse compress
+ * decides the winner. Unlike MSAD or literal-cost estimates, this sees
+ * LZ77 matches, which is what makes one filter genuinely better than
+ * another. The dynamic tree matters: per-row filtering skews the symbol
+ * distribution (many zeros), and fixed Huffman gives that no credit. */
+static size_t fast_score(const uint8_t *blk, int n) {
+  int saved = chain_limit_cur;
+  chain_limit_cur = 32;
+  find_matches(blk, n);
+  chain_limit_cur = saved;
+  greedy_parse(blk, n);
+  build_lengths(freq_ll, NUM_LL, MAX_BITS, len_ll);
+  build_lengths(freq_d, NUM_D, MAX_BITS, len_d);
+  DynPrep prep;
+  prep_dynamic(len_ll, len_d, &prep);
+  size_t dyn_bits = prep.header_bits;
+  size_t fix_bits = 3;
+  int i = 0;
+  while (i < n) {
+    int ml = match_len[i];
+    if (ml >= MIN_MATCH) {
+      int sym = len_sym[ml];
+      dyn_bits += (size_t)len_ll[sym] + len_eb[ml];
+      fix_bits += (size_t)FIX_LL[sym] + len_eb[ml];
+      int d = match_dist[i];
+      dyn_bits += (size_t)len_d[dist_sym[d]] + dist_eb[d];
+      fix_bits += (size_t)FIX_D[dist_sym[d]] + dist_eb[d];
+      i += ml;
+    } else {
+      dyn_bits += (size_t)len_ll[blk[i]];
+      fix_bits += (size_t)FIX_LL[blk[i]];
+      i++;
+    }
+  }
+  dyn_bits += (size_t)len_ll[256];
+  fix_bits += (size_t)FIX_LL[256];
+  return dyn_bits < fix_bits ? dyn_bits : fix_bits;
+}
+
+/* Fast bit estimate of a whole filtered stream, block by block (the match
+ * arrays only hold one BLOCK_LEN block, and the full compress is per-block
+ * too, so the estimate stays faithful to it). */
+static size_t fast_score_stream(size_t flen) {
+  size_t total = 0;
+  size_t off = 0;
+  while (off < flen) {
+    size_t chunk = flen - off;
+    if (chunk > BLOCK_LEN) chunk = BLOCK_LEN;
+    total += fast_score(filt + off, (int)chunk);
+    off += chunk;
+  }
+  return total;
+}
+
+/* ---------------- cost-chosen block splitting ----------------
+ * A fixed 256 KB block forces one Huffman tree on content that may mix
+ * flat and rich regions. Splitting a block only pays when the two parts'
+ * own trees save more than the extra header costs, so split points are
+ * chosen by measurement on the parsed sequence, never assumed. Matches
+ * that would reference before a part's start are counted as literals in
+ * the estimate, because a part compressed on its own cannot see them. */
+
+/* Build the item boundary list for the current forward sequence over
+ * [0,n). item_pos[k] is the start byte of item k; item_pos[nitems] == n. */
+static void build_items(int n) {
+  nitems = 0;
+  int pos = 0;
+  while (pos < n) {
+    item_pos[nitems++] = pos;
+    int L = fw_len[pos];
+    pos += (L ? L : 1);
+  }
+  item_pos[nitems] = n;
+}
+
+/* Symbol frequencies for items [i0,i1) into f_ll/f_d. Matches that
+ * reference before byte `lo` are counted as literals. */
+static void part_freq(int i0, int i1, int lo, const uint8_t *blk,
+                      uint32_t *f_ll, uint32_t *f_d) {
+  for (int i = 0; i < NUM_LL; i++) f_ll[i] = 0;
+  for (int i = 0; i < NUM_D; i++) f_d[i] = 0;
+  for (int k = i0; k < i1; k++) {
+    int s = item_pos[k];
+    int L = fw_len[s];
+    if (L == 0) {
+      f_ll[blk[s]]++;
+    } else {
+      int d = fw_dist[s];
+      if (s - d < lo) {
+        for (int t = 0; t < L; t++) f_ll[blk[s + t]]++;
+      } else {
+        f_ll[len_sym[L]]++;
+        f_d[dist_sym[d]]++;
+      }
+    }
+  }
+  f_ll[256]++;
+}
+
+/* Bit cost of items [i0,i1) under length tables l_ll/l_d. Matches that
+ * reference before byte `lo` are counted as literals. End marker not
+ * included. */
+static size_t part_seq_bits(int i0, int i1, int lo, const uint8_t *blk,
+                            const uint8_t *l_ll, const uint8_t *l_d) {
+  size_t bits = 0;
+  for (int k = i0; k < i1; k++) {
+    int s = item_pos[k];
+    int L = fw_len[s];
+    if (L == 0) {
+      bits += l_ll[blk[s]];
+    } else {
+      int d = fw_dist[s];
+      if (s - d < lo) {
+        for (int t = 0; t < L; t++) bits += l_ll[blk[s + t]];
+      } else {
+        bits += l_ll[len_sym[L]] + len_eb[L];
+        bits += l_d[dist_sym[d]] + dist_eb[d];
+      }
+    }
+  }
+  return bits;
+}
+
+/* Dynamic-block bit cost of items [i0,i1) (a candidate split part): its
+ * own Huffman trees (built from the part's frequencies) plus header plus
+ * sequence plus end marker. Uses scratch arrays, not the globals. */
+static size_t part_dyn_cost(int i0, int i1, int lo, const uint8_t *blk) {
+  static uint32_t pf_ll[NUM_LL];
+  static uint32_t pf_d[NUM_D];
+  static uint8_t pl_ll[NUM_LL];
+  static uint8_t pl_d[NUM_D];
+  part_freq(i0, i1, lo, blk, pf_ll, pf_d);
+  build_lengths(pf_ll, NUM_LL, MAX_BITS, pl_ll);
+  build_lengths(pf_d, NUM_D, MAX_BITS, pl_d);
+  DynPrep prep;
+  prep_dynamic(pl_ll, pl_d, &prep);
+  size_t bits = prep.header_bits + part_seq_bits(i0, i1, lo, blk, pl_ll, pl_d);
+  bits += pl_ll[256];
+  return bits;
+}
+
+/* Best cost-chosen split point for the current forward sequence over
+ * [0,n), or -1. Tries item boundaries every 8192 bytes (a content boundary
+ * can sit anywhere, not only at quarter points); a split must save more
+ * than 8 bytes to be worth the extra block header and re-parse. */
+static int find_best_split(const uint8_t *blk, int n, size_t unsplit_bits) {
+  build_items(n);
+  if (nitems < 4) return -1;
+  int best_p = -1;
+  size_t best_total = unsplit_bits;
+  for (int target = 8192; target < n; target += 8192) {
+    int lo_i = 0, hi_i = nitems;
+    while (lo_i < hi_i) {
+      int mid = (lo_i + hi_i) / 2;
+      if (item_pos[mid] < target) lo_i = mid + 1;
+      else hi_i = mid;
+    }
+    for (int cand = lo_i - 1; cand <= lo_i; cand++) {
+      if (cand <= 0 || cand >= nitems) continue;
+      int p = item_pos[cand];
+      if (p < 2048 || n - p < 2048) continue;
+      size_t costA = part_dyn_cost(0, cand, 0, blk);
+      size_t costB = part_dyn_cost(cand, nitems, p, blk);
+      size_t total = costA + costB;
+      if (total + 64 < best_total) {
+        best_total = total;
+        best_p = p;
+      }
+    }
+  }
+  return best_p;
+}
+
 /* One deflate block: find matches, greedy seed, optimal parse, then emit the
- * cheapest of dynamic / fixed / stored for this block. */
-static void compress_block(BitW *w, const uint8_t *blk, int n, int bfinal) {
+ * cheapest of dynamic / fixed / stored for this block. Split parts recurse
+ * through compress_block_rec with depth 1; the plain entry point below
+ * starts at depth 0. */
+static void compress_block_rec(BitW *w, const uint8_t *blk, int n, int bfinal, int depth) {
+  chain_limit_cur = CHAIN_LIMIT; /* fast filter scoring may have lowered it */
   find_matches(blk, n);
   greedy_parse(blk, n);
   build_lengths(freq_ll, NUM_LL, MAX_BITS, len_ll);
@@ -907,6 +1157,43 @@ static void compress_block(BitW *w, const uint8_t *blk, int n, int bfinal) {
   build_cost_tables();
   dp_parse(blk, n);
   dp_backtrack(blk, n);
+  size_t unsplit_bits = seq_dyn_bits(blk, n);
+  /* One cost-chosen split (top level only, large saving required). The
+   * parts are compressed on their own, each with its own trees. */
+  if (depth == 0 && n >= 16384) {
+    int split = find_best_split(blk, n, unsplit_bits);
+    if (split > 0) {
+      compress_block_rec(w, blk, split, 0, 1);
+      compress_block_rec(w, blk + split, n - split, bfinal, 1);
+      return;
+    }
+  }
+  /* Refinement rounds: the first parse's costs came from the greedy seed.
+   * Rebuild the cost tables from the trees the best parse so far actually
+   * produced, and parse again. Keep the best sequence; stop early when a
+   * round stops improving. Up to 2 parses total (a third parse gained
+   * only ~2k points for ~4 s, too close to the 60 s wall). */
+  size_t best_bits = unsplit_bits;
+  for (int round = 0; round < 1; round++) {
+    my_memcpy(fw_len_bk, fw_len, (size_t)n * sizeof(uint16_t));
+    my_memcpy(fw_dist_bk, fw_dist, (size_t)n * sizeof(uint16_t));
+    my_memcpy(freq_ll_bk, freq_ll, sizeof(freq_ll));
+    my_memcpy(freq_d_bk, freq_d, sizeof(freq_d));
+    size_t saved_bits = best_bits;
+    build_cost_tables();
+    dp_parse(blk, n);
+    dp_backtrack(blk, n);
+    size_t bits2 = seq_dyn_bits(blk, n);
+    if (bits2 >= saved_bits) {
+      my_memcpy(fw_len, fw_len_bk, (size_t)n * sizeof(uint16_t));
+      my_memcpy(fw_dist, fw_dist_bk, (size_t)n * sizeof(uint16_t));
+      my_memcpy(freq_ll, freq_ll_bk, sizeof(freq_ll));
+      my_memcpy(freq_d, freq_d_bk, sizeof(freq_d));
+      break;
+    }
+    best_bits = bits2;
+  }
+  (void)best_bits;
   build_lengths(freq_ll, NUM_LL, MAX_BITS, len_ll);
   build_lengths(freq_d, NUM_D, MAX_BITS, len_d);
   build_codes(len_ll, NUM_LL, code_ll);
@@ -928,6 +1215,10 @@ static void compress_block(BitW *w, const uint8_t *blk, int n, int bfinal) {
     emit_dynamic_header(w, bfinal, &prep);
     emit_seq(w, blk, n, len_ll, code_ll, len_d, code_d);
   }
+}
+
+static void compress_block(BitW *w, const uint8_t *blk, int n, int bfinal) {
+  compress_block_rec(w, blk, n, bfinal, 0);
 }
 
 /* ---------------- top level ---------------- */
@@ -975,25 +1266,58 @@ static int compress_filt(size_t flen, uint8_t *out) {
 
 /* Compress the pixels at inbuf (w*h*bpp bytes) into a zlib stream at
  * outbuf. Returns the stream length, or -1 on bad input.
- * Two filter strategies are tried and the smaller deflate output wins:
- * uniform filter 0, and the per-row MSAD + Huffman-cost search. MSAD and
- * literal cost are poor predictors of deflate size (they ignore LZ77
- * matches), so the choice is made on the actual compressed size. */
+ * Filter strategies are ranked cheaply first (greedy LZ77 + fixed Huffman,
+ * which sees matches, unlike MSAD or literal-cost estimates) and the best
+ * two are fully compressed; the smaller deflate output wins. Strategies:
+ * uniform filters 0..4, and the per-row MSAD + Huffman-cost search. */
 __attribute__((export_name("squeeze")))
 int squeeze(int w, int h, int bpp) {
   if (w <= 0 || h <= 0 || bpp < 1 || bpp > 4) return -1;
   if ((size_t)w * (size_t)h * (size_t)bpp > MAX_PIXELS) return -1;
   init_all();
-  size_t flen0 = choose_filters_uniform(w, h, bpp, 0);
-  int len0 = compress_filt(flen0, outbuf2);
-  size_t flen1 = choose_filters(w, h, bpp);
-  int len1 = compress_filt(flen1, outbuf);
-  if (len0 > 0 && len0 < len1) {
-    dbg_flen = flen0;
-    my_memcpy(outbuf, outbuf2, (size_t)len0);
-    return len0;
+  int strat_id[6];
+  size_t strat_score[6];
+  int nstrat = 0;
+  for (int f = 0; f < 5; f++) {
+    size_t fl = choose_filters_uniform(w, h, bpp, f);
+    strat_id[nstrat] = f;
+    strat_score[nstrat] = fast_score_stream(fl);
+    nstrat++;
   }
-  dbg_flen = flen1;
+  {
+    size_t fl = choose_filters(w, h, bpp);
+    strat_id[nstrat] = 5;
+    strat_score[nstrat] = fast_score_stream(fl);
+    nstrat++;
+  }
+  int b1 = 0, b2 = 1;
+  if (strat_score[1] < strat_score[0]) { b1 = 1; b2 = 0; }
+  for (int s = 2; s < nstrat; s++) {
+    if (strat_score[s] < strat_score[b1]) { b2 = b1; b1 = s; }
+    else if (strat_score[s] < strat_score[b2]) { b2 = s; }
+  }
+  int len1 = -1, len2 = -1;
+  size_t fl1 = 0, fl2 = 0;
+  {
+    int s = strat_id[b1];
+    size_t fl = (s < 5) ? choose_filters_uniform(w, h, bpp, s)
+                         : choose_filters(w, h, bpp);
+    fl1 = fl;
+    len1 = compress_filt(fl, outbuf);
+  }
+  {
+    int s = strat_id[b2];
+    size_t fl = (s < 5) ? choose_filters_uniform(w, h, bpp, s)
+                         : choose_filters(w, h, bpp);
+    fl2 = fl;
+    len2 = compress_filt(fl, outbuf2);
+  }
+  if (len2 > 0 && len2 < len1) {
+    dbg_flen = fl2;
+    my_memcpy(outbuf, outbuf2, (size_t)len2);
+    return len2;
+  }
+  dbg_flen = fl1;
   return len1;
 }
 
